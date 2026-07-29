@@ -5,7 +5,7 @@ import os
 import tempfile
 from pathlib import Path
 from threading import Event
-from typing import Callable
+from typing import Callable, Iterable
 
 import fitz
 
@@ -45,12 +45,20 @@ def inspect_pdf(path: Path, password: str | None = None) -> tuple[int, int]:
 class PdfProcessor:
     """Processa um PDF por vez e mede cada candidato efetivamente salvo em disco."""
 
-    def __init__(self, cancel_event: Event | None = None, progress: Progress | None = None):
+    def __init__(
+        self,
+        cancel_event: Event | None = None,
+        progress: Progress | None = None,
+        protected_sources: Iterable[Path] = (),
+    ):
         self.cancel_event = cancel_event or Event()
         self.progress = progress or (lambda _message, _done, _total: None)
+        self.protected_sources = {self._normalized_path(path) for path in protected_sources}
 
     def process(self, job: PdfJob, options: ProcessingOptions) -> list[PartResult]:
         ensure_writable_directory(options.output_dir)
+        # A chamada isolada também nunca deve substituir o próprio arquivo de origem.
+        self.protected_sources.add(self._normalized_path(job.path))
         pages = parse_page_range(job.page_range, job.total_pages)
         results: list[PartResult] = []
         part_number = 1
@@ -123,18 +131,13 @@ class PdfProcessor:
     def _write_final(self, source: fitz.Document, job: PdfJob, pages: list[int], part: int, options: ProcessingOptions, temp: Path) -> Path:
         name = part_filename(job.path.stem, part, pages, options.include_pages)
         destination = available_path(options.output_dir / name, options.overwrite)
-        if destination.resolve() == job.path.resolve():
-            raise ValueError("O arquivo de saída não pode substituir o PDF original.")
-        staged = temp / "final.pdf"
-        self._save_pages(source, pages, staged, options.remove_metadata)
-        self._check_cancelled()
-        if options.overwrite:
-            os.replace(staged, destination)
-        else:
-            # Reserva exclusiva evita corrida e mantém a publicação atômica no diretório final.
-            with destination.open("xb") as target, staged.open("rb") as origin:
-                while chunk := origin.read(1024 * 1024):
-                    target.write(chunk)
+        self._validate_destination(destination)
+        staged = self._staging_path(destination)
+        try:
+            self._save_pages(source, pages, staged, options.remove_metadata)
+            self._check_cancelled()
+            self._publish(staged, destination, options.overwrite)
+        finally:
             staged.unlink(missing_ok=True)
         return destination
 
@@ -155,7 +158,17 @@ class PdfProcessor:
             LOGGER.info("Rasterização página %d, %d DPI, qualidade %d: %d bytes", page + 1, dpi, quality, size)
             if size <= options.max_bytes:
                 destination = available_path(options.output_dir / part_filename(job.path.stem, part, [page], options.include_pages), options.overwrite)
-                os.replace(staged, destination)
+                self._validate_destination(destination)
+                destination_staged = self._staging_path(destination)
+                try:
+                    # O temporário de rasterização pode estar em outro volume. Copiá-lo
+                    # primeiro permite que a publicação final seja uma troca atômica local.
+                    with staged.open("rb") as origin, destination_staged.open("wb") as target:
+                        while chunk := origin.read(1024 * 1024):
+                            target.write(chunk)
+                    self._publish(destination_staged, destination, options.overwrite)
+                finally:
+                    destination_staged.unlink(missing_ok=True)
                 warning = "Página rasterizada; texto pesquisável pode ter sido perdido (OCR não incluído)."
                 return PartResult(job.path, destination, (page,), size, options.mode, "Concluído com aviso", warning)
         warning = f"A página {page + 1} continuou acima do limite após {len(PROFILES[options.mode].dpis)} tentativas."
@@ -165,3 +178,28 @@ class PdfProcessor:
         if self.cancel_event.is_set():
             LOGGER.info("Processamento cancelado pelo usuário")
             raise ProcessingCancelled("Processamento cancelado pelo usuário.")
+
+    @staticmethod
+    def _normalized_path(path: Path) -> str:
+        return os.path.normcase(str(path.resolve()))
+
+    def _validate_destination(self, destination: Path) -> None:
+        if self._normalized_path(destination) in self.protected_sources:
+            raise ValueError("O arquivo de saída não pode substituir um PDF da fila de processamento.")
+
+    @staticmethod
+    def _staging_path(destination: Path) -> Path:
+        descriptor, name = tempfile.mkstemp(prefix=f".{destination.stem}_", suffix=".tmp", dir=destination.parent)
+        os.close(descriptor)
+        staged = Path(name)
+        staged.unlink()
+        return staged
+
+    @staticmethod
+    def _publish(staged: Path, destination: Path, overwrite: bool) -> None:
+        if overwrite:
+            os.replace(staged, destination)
+            return
+        # O hard link reserva o nome sem substituir um arquivo criado após available_path.
+        os.link(staged, destination)
+        staged.unlink()

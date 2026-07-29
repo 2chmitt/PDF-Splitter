@@ -150,10 +150,11 @@ class MainWindow:
 
     def _process_all(self, jobs: list[PdfJob], options: ProcessingOptions, generate_report: bool) -> None:
         started = time.monotonic(); results = []
+        queued_sources = [job.path for job in jobs]
         try:
             for number, job in enumerate(jobs, 1):
                 self.messages.put(("current", f"Processando {job.path.name}"))
-                processor = PdfProcessor(self.cancel_event, lambda msg, done, total, n=number: self.messages.put(("progress", msg, done, total, n, len(jobs), len(results))))
+                processor = PdfProcessor(self.cancel_event, lambda msg, done, total, n=number: self.messages.put(("progress", msg, done, total, n, len(jobs), len(results))), queued_sources)
                 results.extend(processor.process(job, options))
                 self.messages.put(("counts", number, sum(r.output is not None for r in results)))
             report = write_report(results, options.output_dir) if generate_report else None
